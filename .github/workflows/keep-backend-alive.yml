@@ -2,9 +2,14 @@ name: Keep Render Backend Alive
 
 on:
   schedule:
-    # Ping every 5 minutes (offset from :00 to avoid top-of-hour queue spikes),
-    # safely under Render free tier's 15-minute inactivity spin-down window.
-    - cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * *"
+    # Ping every 5 minutes so Render free tier stays well inside its 15-minute idle threshold
+    # even with occasional GitHub Actions scheduler queue delays.
+    - cron: "*/5 * * * *"
+  push:
+    branches:
+      - master
+    paths:
+      - ".github/workflows/keep-backend-alive.yml"
   workflow_dispatch:
 
 permissions: {}
@@ -18,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Wake and verify Render backend /health
+      - name: Wake and verify Render backend (/health GET and HEAD)
         run: |
           set -euo pipefail
           URL="https://qml-backend-nczx.onrender.com/health"
@@ -26,14 +31,17 @@ jobs:
           for attempt in 1 2 3; do
             echo "Attempt $attempt: GET $URL"
             HTTP_CODE=$(curl -sS -o /tmp/health.json -w "%{http_code}" --max-time 90 "$URL" || echo "000")
-            echo "HTTP status: $HTTP_CODE"
+            echo "GET HTTP status: $HTTP_CODE"
             cat /tmp/health.json 2>/dev/null || true
             echo ""
+
             if [ "$HTTP_CODE" = "200" ]; then
               echo "Verifying HEAD $URL"
               HEAD_CODE=$(curl -sS -I -o /dev/null -w "%{http_code}" --max-time 30 "$URL" || echo "000")
-              echo "HEAD status: $HEAD_CODE"
-              exit 0
+              echo "HEAD HTTP status: $HEAD_CODE"
+              if [ "$HEAD_CODE" = "200" ]; then
+                exit 0
+              fi
             fi
             sleep 15
           done
