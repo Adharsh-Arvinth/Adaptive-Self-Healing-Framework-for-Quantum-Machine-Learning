@@ -17,8 +17,9 @@ import math
 import os
 import re
 import sys
+import threading
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 import numpy as np
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -33,10 +34,67 @@ sys.path.insert(0, PROJECT_ROOT)
 # Ensure data directory exists for SQLite and bandit storage
 os.makedirs(os.path.join(PROJECT_ROOT, "data"), exist_ok=True)
 
-from backend.qml_model import CircuitConfig, FailureType, VQCModel, load_dataset
-from backend.repair_library import CandidateRepair, RepairArm
-from backend.deployment import DeploymentStatus
-from backend.pipeline import PipelineState, PipelineStepResult, SelfHealingPipeline
+if TYPE_CHECKING:
+    from backend.qml_model import CircuitConfig, FailureType, VQCModel, load_dataset
+    from backend.repair_library import CandidateRepair, RepairArm
+    from backend.deployment import DeploymentStatus
+    from backend.pipeline import PipelineState, PipelineStepResult, SelfHealingPipeline
+
+_ML_LOAD_LOCK = threading.Lock()
+_ML_LOADED = False
+
+CircuitConfig: Any = None
+FailureType: Any = None
+VQCModel: Any = None
+load_dataset: Any = None
+CandidateRepair: Any = None
+RepairArm: Any = None
+DeploymentStatus: Any = None
+PipelineState: Any = None
+PipelineStepResult: Any = None
+SelfHealingPipeline: Any = None
+
+
+def _ensure_ml_loaded() -> None:
+    """Lazy-load PennyLane/scikit-learn modules so Uvicorn binds and answers /health immediately."""
+    global _ML_LOADED
+    global CircuitConfig, FailureType, VQCModel, load_dataset
+    global CandidateRepair, RepairArm, DeploymentStatus
+    global PipelineState, PipelineStepResult, SelfHealingPipeline
+
+    if _ML_LOADED:
+        return
+    with _ML_LOAD_LOCK:
+        if _ML_LOADED:
+            return
+        from backend.qml_model import (
+            CircuitConfig as _CircuitConfig,
+            FailureType as _FailureType,
+            VQCModel as _VQCModel,
+            load_dataset as _load_dataset,
+        )
+        from backend.repair_library import (
+            CandidateRepair as _CandidateRepair,
+            RepairArm as _RepairArm,
+        )
+        from backend.deployment import DeploymentStatus as _DeploymentStatus
+        from backend.pipeline import (
+            PipelineState as _PipelineState,
+            PipelineStepResult as _PipelineStepResult,
+            SelfHealingPipeline as _SelfHealingPipeline,
+        )
+
+        CircuitConfig = _CircuitConfig
+        FailureType = _FailureType
+        VQCModel = _VQCModel
+        load_dataset = _load_dataset
+        CandidateRepair = _CandidateRepair
+        RepairArm = _RepairArm
+        DeploymentStatus = _DeploymentStatus
+        PipelineState = _PipelineState
+        PipelineStepResult = _PipelineStepResult
+        SelfHealingPipeline = _SelfHealingPipeline
+        _ML_LOADED = True
 
 
 # ----------------------------------------------------------------------
@@ -148,9 +206,19 @@ class LabSession:
 
         self.active_connections: Set[WebSocket] = set()
         self.telemetry_history: List[Dict[str, Any]] = []
+        self._init_lock = threading.Lock()
+
+    def ensure_initialized(self) -> None:
+        """Lazily initialize the default experiment once ML modules are ready."""
+        if self.pipeline is not None and self.model is not None:
+            return
+        with self._init_lock:
+            if self.pipeline is None or self.model is None:
+                self.initialize_experiment(StartExperimentRequest())
 
     def initialize_experiment(self, req: StartExperimentRequest) -> None:
         """Initialize or reset the QML model, dataset, and self-healing pipeline."""
+        _ensure_ml_loaded()
         X_tr, y_tr, X_v, y_v = load_dataset(req.dataset, seed=req.seed)
         self.X_train, self.y_train, self.X_val, self.y_val = X_tr, y_tr, X_v, y_v
 
@@ -361,6 +429,8 @@ class SessionRegistry:
             sess = LabSession(sid)
             sess.initialize_experiment(StartExperimentRequest())
             self.sessions[sid] = sess
+        else:
+            sess.ensure_initialized()
         sess.last_used = time.monotonic()
         return sess
 
@@ -396,8 +466,8 @@ def ensure_capacity(s: LabSession) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Ensure default model is initialized on startup
-    state_mgr.initialize_experiment(StartExperimentRequest())
+    # Warm up heavy ML/QML modules in the background so /health responds immediately on cold boot.
+    warmup_task = asyncio.create_task(asyncio.to_thread(state_mgr.ensure_initialized))
 
     async def janitor():
         while True:
@@ -407,6 +477,8 @@ async def lifespan(app: FastAPI):
     janitor_task = asyncio.create_task(janitor())
     yield
     janitor_task.cancel()
+    if not warmup_task.done():
+        warmup_task.cancel()
     # Gracefully stop runners on shutdown
     for sess in list(sessions.sessions.values()):
         if sess.runner_task and not sess.runner_task.done():
