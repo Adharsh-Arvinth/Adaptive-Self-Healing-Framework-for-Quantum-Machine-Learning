@@ -23,6 +23,10 @@ def test_health_check(client):
     assert data["status"] == "ok"
     assert "PennyLane" in data["framework"]
 
+    for path in ("/", "/api", "/api/", "/health", "/api/health"):
+        head_res = client.head(path)
+        assert head_res.status_code == 200
+
 
 def test_experiment_status_and_step(client):
     # Step synchronously

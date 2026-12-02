@@ -21,7 +21,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 import numpy as np
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, model_validator
@@ -639,6 +639,16 @@ def get_root(request: Request):
 def get_health():
     """System health status and framework verification."""
     return HealthResponse()
+
+
+@app.head("/", include_in_schema=False)
+@app.head("/api", include_in_schema=False)
+@app.head("/api/", include_in_schema=False)
+@app.head("/health", include_in_schema=False)
+@app.head("/api/health", include_in_schema=False)
+def head_health():
+    """Lightweight HEAD probe for uptime monitors and external cron services (e.g., cron-job.org)."""
+    return Response(status_code=200, media_type="application/json")
 
 
 @app.get("/api/experiment/status")
